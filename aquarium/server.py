@@ -11,6 +11,7 @@ Endpoints (all JSON, no third-party packages):
   GET  /api/bus                 delivery/loss/duplicate events
   GET  /api/restarts            restart recovery report
   GET  /api/artifacts/<name>    stored JSON artifacts
+  GET  /api/guide/...           guide-board program layer (see api/guide.py)
 
 The service never opens a real audio device.  ``--now`` is simulated
 microseconds; omission means "after the narration and the grace period".
@@ -29,18 +30,22 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from aquarium import api as guide_api                              # noqa: E402
 from aquarium.engine import scenario as sc                    # noqa: E402
+from aquarium.engine.program import CatalogError, ProgramLedger  # noqa: E402
 from aquarium.engine.restart import recover                   # noqa: E402
 from aquarium.engine.runner import run                        # noqa: E402
 from aquarium.engine.util import stable_json, FRAME_US        # noqa: E402
 
 ARTIFACT_PATH = re.compile(r"^/api/artifacts/([a-z0-9_.-]+)$")
+MAX_BODY = 4 * 1024 * 1024
 
 
 class State:
-    def __init__(self, artifacts_dir):
+    def __init__(self, artifacts_dir, program_path=None):
         self.artifacts_dir = artifacts_dir
         self.full = run()
+        self.programs = ProgramLedger(self.full, path=program_path)
 
     def final(self):
         return self.full.final()
@@ -96,8 +101,45 @@ def make_handler(state):
             self.end_headers()
             self.wfile.write(body)
 
+        def _body(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length < 0 or length > MAX_BODY:
+                raise CatalogError("bad_request",
+                                   {"why": "content length out of range"})
+            raw = self.rfile.read(length) if length else b""
+            if not raw:
+                return {}
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise CatalogError("bad_json", {"why": "body is not JSON"})
+            if not isinstance(data, dict):
+                raise CatalogError("bad_json", {"why": "object required"})
+            return data
+
+        def _guide(self, method):
+            path, _, query = self.path.partition("?")
+            headers = {k: v for k, v in self.headers.items()}
+            try:
+                body = self._body() if method in ("POST", "PUT", "PATCH") \
+                    else {}
+                code, payload = guide_api.dispatch(
+                    state.programs, method, path, query, body, headers)
+                return self._json(code, payload)
+            except CatalogError as exc:
+                return self._json(exc.status,
+                                  {"error": exc.code, "detail": exc.detail})
+            except Exception as exc:               # pragma: no cover
+                return self._json(500, {"error": "internal",
+                                        "detail": repr(exc)})
+
         def do_GET(self):
             path, _, query = self.path.partition("?")
+            if path.startswith("/api/guide/"):
+                return self._guide("GET")
             params = {}
             for part in query.split("&") if query else []:
                 if "=" in part:
@@ -110,6 +152,7 @@ def make_handler(state):
                         "narration_end_us": sc.AUDIBLE_END * FRAME_US,
                         "final_at_us": (sc.AUDIBLE_END
                                         + sc.FINAL_GRACE) * FRAME_US,
+                        "guide_program": True,
                     })
                 if path == "/api/scenario":
                     return self._json(200, state.scenario())
@@ -146,7 +189,14 @@ def make_handler(state):
                                       "/api/tracks/1", "/api/tracks/2",
                                       "/api/receipts/1", "/api/receipts/2",
                                       "/api/bus", "/api/restarts",
-                                      "/api/artifacts/<name>"],
+                                      "/api/artifacts/<name>",
+                                      "/api/guide/channels",
+                                      "/api/guide/materials",
+                                      "/api/guide/materials/copy",
+                                      "/api/guide/clips",
+                                      "/api/guide/grants",
+                                      "/api/guide/pub/release",
+                                      "/api/guide/pub/play"],
                     })
                 return self._json(404, {"error": "unknown path"})
             except ValueError as exc:
@@ -154,11 +204,21 @@ def make_handler(state):
             except Exception as exc:               # pragma: no cover
                 return self._json(500, {"error": repr(exc)})
 
+        def do_POST(self):
+            if self.path.partition("?")[0].startswith("/api/guide/"):
+                return self._guide("POST")
+            if self.path.partition("?")[0] == "/api/guide":
+                return self._guide("POST")
+            return self._json(404, {"error": "unknown path"})
+
+        do_PUT = do_POST
+
     return Handler
 
 
-def build_server(host="127.0.0.1", port=0, artifacts_dir=""):
-    state = State(artifacts_dir)
+def build_server(host="127.0.0.1", port=0, artifacts_dir="",
+                 program_path=None):
+    state = State(artifacts_dir, program_path=program_path)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     return server, state
 
@@ -168,8 +228,12 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--artifacts", default=os.path.join(HERE, "artifacts"))
+    ap.add_argument("--program-state",
+                    default=os.path.join(HERE, "state", "programs.json"),
+                    help="durable JSON store for clips, releases and grants")
     ns = ap.parse_args(argv)
-    server, _ = build_server(ns.host, ns.port, ns.artifacts)
+    server, _ = build_server(ns.host, ns.port, ns.artifacts,
+                             program_path=ns.program_state)
     print(f"aquarium rehearsal backend on http://{ns.host}:{ns.port}"
           f"  (simulated; no audio device)", flush=True)
     try:
