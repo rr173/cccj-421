@@ -1,0 +1,1 @@
+{"deterministic":true,"duplicates":{"1":[[1100,1109]],"2":[[320,329]]},"empty_but_received":[[720,729],[740,759]],"final_at_us":1381000,"gaps":{"1":[],"2":[[400,430],[890,909]]},"message_count":1094,"missing":[],"narration_end_us":1291000,"receipt_count":1063,"restart_ok":true,"restart_problems":[],"silent":{"1":[[200,229]],"2":[[470,500]]},"two_track_instants":[[701,801]]}
