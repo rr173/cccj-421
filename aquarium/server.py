@@ -12,6 +12,7 @@ Endpoints (all JSON, no third-party packages):
   GET  /api/restarts            restart recovery report
   GET  /api/artifacts/<name>    stored JSON artifacts
   GET  /api/guide/...           guide-board program layer (see api/guide.py)
+  GET  /api/visit/...           group reservations + check-in (api/visit.py)
 
 The service never opens a real audio device.  ``--now`` is simulated
 microseconds; omission means "after the narration and the grace period".
@@ -31,21 +32,24 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from aquarium import api as guide_api                              # noqa: E402
+from aquarium.api import visit as visit_api                     # noqa: E402
 from aquarium.engine import scenario as sc                    # noqa: E402
 from aquarium.engine.program import CatalogError, ProgramLedger  # noqa: E402
 from aquarium.engine.restart import recover                   # noqa: E402
 from aquarium.engine.runner import run                        # noqa: E402
 from aquarium.engine.util import stable_json, FRAME_US        # noqa: E402
+from aquarium.engine.visit import VisitLedger                 # noqa: E402
 
 ARTIFACT_PATH = re.compile(r"^/api/artifacts/([a-z0-9_.-]+)$")
 MAX_BODY = 4 * 1024 * 1024
 
 
 class State:
-    def __init__(self, artifacts_dir, program_path=None):
+    def __init__(self, artifacts_dir, program_path=None, visit_path=None):
         self.artifacts_dir = artifacts_dir
         self.full = run()
         self.programs = ProgramLedger(self.full, path=program_path)
+        self.visit = VisitLedger(path=visit_path)
 
     def final(self):
         return self.full.final()
@@ -136,10 +140,28 @@ def make_handler(state):
                 return self._json(500, {"error": "internal",
                                         "detail": repr(exc)})
 
+        def _visit(self, method):
+            path, _, query = self.path.partition("?")
+            headers = {k: v for k, v in self.headers.items()}
+            try:
+                body = self._body() if method in ("POST", "PUT", "PATCH") \
+                    else {}
+                code, payload = visit_api.dispatch(
+                    state.visit, method, path, query, body, headers)
+                return self._json(code, payload)
+            except CatalogError as exc:
+                return self._json(exc.status,
+                                  {"error": exc.code, "detail": exc.detail})
+            except Exception as exc:               # pragma: no cover
+                return self._json(500, {"error": "internal",
+                                        "detail": repr(exc)})
+
         def do_GET(self):
             path, _, query = self.path.partition("?")
             if path.startswith("/api/guide/"):
                 return self._guide("GET")
+            if path.startswith("/api/visit/"):
+                return self._visit("GET")
             params = {}
             for part in query.split("&") if query else []:
                 if "=" in part:
@@ -153,6 +175,7 @@ def make_handler(state):
                         "final_at_us": (sc.AUDIBLE_END
                                         + sc.FINAL_GRACE) * FRAME_US,
                         "guide_program": True,
+                        "group_visit": True,
                     })
                 if path == "/api/scenario":
                     return self._json(200, state.scenario())
@@ -196,7 +219,16 @@ def make_handler(state):
                                       "/api/guide/clips",
                                       "/api/guide/grants",
                                       "/api/guide/pub/release",
-                                      "/api/guide/pub/play"],
+                                      "/api/guide/pub/play",
+                                      "/api/visit/day",
+                                      "/api/visit/sessions",
+                                      "/api/visit/sessions/<id>/close",
+                                      "/api/visit/sessions/<id>/restore",
+                                      "/api/visit/walks",
+                                      "/api/visit/groups",
+                                      "/api/visit/groups/<id>",
+                                      "/api/visit/groups/<id>/end",
+                                      "/api/visit/checkins"],
                     })
                 return self._json(404, {"error": "unknown path"})
             except ValueError as exc:
@@ -209,6 +241,10 @@ def make_handler(state):
                 return self._guide("POST")
             if self.path.partition("?")[0] == "/api/guide":
                 return self._guide("POST")
+            if self.path.partition("?")[0].startswith("/api/visit/"):
+                return self._visit("POST")
+            if self.path.partition("?")[0] == "/api/visit":
+                return self._visit("POST")
             return self._json(404, {"error": "unknown path"})
 
         do_PUT = do_POST
@@ -217,8 +253,9 @@ def make_handler(state):
 
 
 def build_server(host="127.0.0.1", port=0, artifacts_dir="",
-                 program_path=None):
-    state = State(artifacts_dir, program_path=program_path)
+                 program_path=None, visit_path=None):
+    state = State(artifacts_dir, program_path=program_path,
+                  visit_path=visit_path)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     return server, state
 
@@ -231,9 +268,13 @@ def main(argv=None):
     ap.add_argument("--program-state",
                     default=os.path.join(HERE, "state", "programs.json"),
                     help="durable JSON store for clips, releases and grants")
+    ap.add_argument("--visit-state",
+                    default=os.path.join(HERE, "state", "visit.json"),
+                    help="durable JSON store for sessions, groups, check-ins")
     ns = ap.parse_args(argv)
     server, _ = build_server(ns.host, ns.port, ns.artifacts,
-                             program_path=ns.program_state)
+                             program_path=ns.program_state,
+                             visit_path=ns.visit_state)
     print(f"aquarium rehearsal backend on http://{ns.host}:{ns.port}"
           f"  (simulated; no audio device)", flush=True)
     try:

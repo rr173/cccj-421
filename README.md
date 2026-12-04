@@ -75,14 +75,19 @@ aquarium/
   engine/btoken.py      content + account tokens
   engine/program.py     guide-board programs: materials, clip versions,
                         releases, per-channel grants, playback
+  engine/visit.py       group visits: sessions, walks, applications,
+                        re-planning, check-in settlement
   api/guide.py          HTTP routes for the program layer
+  api/visit.py          HTTP routes for the group-visit layer
   server.py             stdlib HTTP API
   tests/                unit, API and end-to-end tests
   tools/make_artifacts.py
   tools/demo_program.py end-to-end program demo (see below)
+  tools/demo_visit.py   closure-and-replan visit demo (see above)
   artifacts/            generated JSON reports (checked in)
   docs/CONTRACT.md      detailed semantics of the rehearsal
   docs/PROGRAM.md       guide-board program API
+  docs/VISIT.md         group-visit reservation and check-in API
 ```
 
 ## Guide-board programs
@@ -124,14 +129,51 @@ original frames in several program positions, then part of the material
 is revoked for one channel only -- only that channel's playback loses
 those contributions, and re-granting restores it.
 
+## Group visits: reservations and on-site check-in
+
+Alongside the rehearsal and the programs, the back office runs one
+operating day of school-group visits in integer minutes
+(`aquarium/engine/visit.py`, HTTP routes under `/api/visit/`, details in
+`docs/VISIT.md`):
+
+* the staff registers the day's **sessions** (fixed number, open/close
+  minute, capacity) and the **walking minutes** between exhibits before
+  the first application;
+* a **group** applies with its party size, its exhibits in order (each
+  once) and its earliest-open / latest-close window; stops must chain
+  through the walking minutes and never exceed a session's capacity --
+  groups that cannot get a complete itinerary are waitlisted;
+* the staff settles the day's open sessions in open-minute order,
+  submitting the actually arrived groups per session (empty lists
+  allowed); invalid entries refuse the whole batch, no-shows are marked
+  absent and release their later seats, and check-in requests are
+  idempotent (`request_id` + minute + list replays the original
+  receipt);
+* sessions can be closed and restored (only while they open later than
+  the last settled minute) and reservations can be ended; every change
+  re-plans everyone: checked-in groups first (their checked-in stops
+  are facts and the continuation starts from the last attended
+  session), then not-yet-started groups, earlier applications first,
+  each group taking the stop-by-stop earliest itinerary.
+
+The visit store (`aquarium/state/visit.json`) is durable and every
+operation is atomic under one lock, so concurrent requests and restarts
+only observe completely applied check-ins, itineraries and quotas.
+
+`python3 -I aquarium/tools/demo_visit.py` shows the required story: a
+group checks in at its first stop, a session closes, and the re-plan
+keeps the in-house group's complete continuation while a not-yet-arrived
+group is waitlisted -- until the closure is lifted.
+
 ## Running
 
 All commands work under isolated Python (`-I`), so no site-packages or
 current-directory imports are involved:
 
 ```bash
-python3 -I aquarium/tests/run_all.py          # 84 tests
+python3 -I aquarium/tests/run_all.py          # 116 tests
 python3 -I aquarium/tools/demo_program.py     # program demo (asserts)
+python3 -I aquarium/tools/demo_visit.py       # visit closure demo (asserts)
 python3 -I aquarium/tools/make_artifacts.py   # regenerate artifacts/
 python3 -I aquarium/server.py --port 8765     # HTTP API
 ```
@@ -141,7 +183,11 @@ HTTP endpoints: `/api/health`, `/api/scenario`, `/api/stream?now=<us>`,
 `/api/restarts`, `/api/artifacts/<name>`, plus the guide-board routes
 `/api/guide/channels`, `/api/guide/materials`, `/api/guide/clips`,
 `/api/guide/grants`, `/api/guide/releases`, `/api/guide/pub/release`,
-`/api/guide/pub/play` (details in `docs/PROGRAM.md`).
+`/api/guide/pub/play` (details in `docs/PROGRAM.md`), plus the
+group-visit routes `/api/visit/day`, `/api/visit/sessions` (and
+`.../<id>/close` / `.../<id>/restore`), `/api/visit/walks`,
+`/api/visit/groups` (and `.../<id>` / `.../<id>/end`) and
+`/api/visit/checkins` (details in `docs/VISIT.md`).
 
 Everything is deterministic: repeated runs produce byte-identical JSON,
 independent of `PYTHONHASHSEED` (hashing uses FNV-1a directly).

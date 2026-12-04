@@ -11,7 +11,8 @@ sys.path.insert(0, HERE)
 
 MODULES = ["test_scenario", "test_join", "test_streaming", "test_restart",
            "test_api", "test_duplicates", "test_end_to_end",
-           "test_program", "test_program_story", "test_guide_api"]
+           "test_program", "test_program_story", "test_guide_api",
+           "test_visit", "test_visit_api"]
 
 if __name__ == "__main__":
     loader = unittest.TestLoader()
