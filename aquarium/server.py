@@ -13,6 +13,9 @@ Endpoints (all JSON, no third-party packages):
   GET  /api/artifacts/<name>    stored JSON artifacts
   GET  /api/guide/...           guide-board program layer (see api/guide.py)
   GET  /api/visit/...           group reservations + check-in (api/visit.py)
+  /api/receiver/...            guide-receiver loans, offline counter books
+                               and center deposit reconciliation
+                               (api/receiver.py, engine/receiver.py)
 
 The service never opens a real audio device.  ``--now`` is simulated
 microseconds; omission means "after the narration and the grace period".
@@ -33,23 +36,29 @@ if HERE not in sys.path:
 
 from aquarium import api as guide_api                              # noqa: E402
 from aquarium.api import visit as visit_api                     # noqa: E402
+from aquarium.api import receiver as receiver_api               # noqa: E402
 from aquarium.engine import scenario as sc                    # noqa: E402
 from aquarium.engine.program import CatalogError, ProgramLedger  # noqa: E402
 from aquarium.engine.restart import recover                   # noqa: E402
 from aquarium.engine.runner import run                        # noqa: E402
 from aquarium.engine.util import stable_json, FRAME_US        # noqa: E402
 from aquarium.engine.visit import VisitLedger                 # noqa: E402
+from aquarium.engine.receiver import ReceiverService          # noqa: E402
 
 ARTIFACT_PATH = re.compile(r"^/api/artifacts/([a-z0-9_.-]+)$")
 MAX_BODY = 4 * 1024 * 1024
 
 
 class State:
-    def __init__(self, artifacts_dir, program_path=None, visit_path=None):
+    def __init__(self, artifacts_dir, program_path=None, visit_path=None,
+                 receiver_counter_dir=None, receiver_center_path=None):
         self.artifacts_dir = artifacts_dir
         self.full = run()
         self.programs = ProgramLedger(self.full, path=program_path)
         self.visit = VisitLedger(path=visit_path)
+        self.receiver = ReceiverService(
+            counter_dir=receiver_counter_dir,
+            center_path=receiver_center_path)
 
     def final(self):
         return self.full.final()
@@ -156,12 +165,30 @@ def make_handler(state):
                 return self._json(500, {"error": "internal",
                                         "detail": repr(exc)})
 
+        def _receiver(self, method):
+            path, _, query = self.path.partition("?")
+            headers = {k: v for k, v in self.headers.items()}
+            try:
+                body = self._body() if method in ("POST", "PUT", "PATCH") \
+                    else {}
+                code, payload = receiver_api.dispatch(
+                    state.receiver, method, path, query, body, headers)
+                return self._json(code, payload)
+            except CatalogError as exc:
+                return self._json(exc.status,
+                                  {"error": exc.code, "detail": exc.detail})
+            except Exception as exc:               # pragma: no cover
+                return self._json(500, {"error": "internal",
+                                        "detail": repr(exc)})
+
         def do_GET(self):
             path, _, query = self.path.partition("?")
             if path.startswith("/api/guide/"):
                 return self._guide("GET")
             if path.startswith("/api/visit/"):
                 return self._visit("GET")
+            if path.startswith("/api/receiver/"):
+                return self._receiver("GET")
             params = {}
             for part in query.split("&") if query else []:
                 if "=" in part:
@@ -176,6 +203,7 @@ def make_handler(state):
                                         + sc.FINAL_GRACE) * FRAME_US,
                         "guide_program": True,
                         "group_visit": True,
+                        "receiver_loans": True,
                     })
                 if path == "/api/scenario":
                     return self._json(200, state.scenario())
@@ -228,7 +256,18 @@ def make_handler(state):
                                       "/api/visit/groups",
                                       "/api/visit/groups/<id>",
                                       "/api/visit/groups/<id>/end",
-                                      "/api/visit/checkins"],
+                                      "/api/visit/checkins",
+                                      "/api/receiver/counters",
+                                      "/api/receiver/devices",
+                                      "/api/receiver/counters/<id>/lend",
+                                      "/api/receiver/counters/<id>/return",
+                                      "/api/receiver/counters/<id>/sync",
+                                      "/api/receiver/center/devices",
+                                      "/api/receiver/center/reconciliation",
+                                      "/api/receiver/center/ingest",
+                                      "/api/receiver/finance/loans",
+                                      "/api/receiver/finance/refunds",
+                                      "/api/receiver/finance/refunds/<loan>/confirm"],
                     })
                 return self._json(404, {"error": "unknown path"})
             except ValueError as exc:
@@ -245,6 +284,8 @@ def make_handler(state):
                 return self._visit("POST")
             if self.path.partition("?")[0] == "/api/visit":
                 return self._visit("POST")
+            if self.path.partition("?")[0].startswith("/api/receiver/"):
+                return self._receiver("POST")
             return self._json(404, {"error": "unknown path"})
 
         do_PUT = do_POST
@@ -253,9 +294,12 @@ def make_handler(state):
 
 
 def build_server(host="127.0.0.1", port=0, artifacts_dir="",
-                 program_path=None, visit_path=None):
+                 program_path=None, visit_path=None,
+                 receiver_counter_dir=None, receiver_center_path=None):
     state = State(artifacts_dir, program_path=program_path,
-                  visit_path=visit_path)
+                  visit_path=visit_path,
+                  receiver_counter_dir=receiver_counter_dir,
+                  receiver_center_path=receiver_center_path)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     return server, state
 
@@ -271,10 +315,19 @@ def main(argv=None):
     ap.add_argument("--visit-state",
                     default=os.path.join(HERE, "state", "visit.json"),
                     help="durable JSON store for sessions, groups, check-ins")
+    ap.add_argument("--receiver-counter-dir",
+                    default=os.path.join(HERE, "state", "receiver_counters"),
+                    help="directory of per-counter durable receiver books")
+    ap.add_argument("--receiver-center-state",
+                    default=os.path.join(HERE, "state",
+                                          "receiver_center.json"),
+                    help="durable JSON store for the reconciliation center")
     ns = ap.parse_args(argv)
     server, _ = build_server(ns.host, ns.port, ns.artifacts,
                              program_path=ns.program_state,
-                             visit_path=ns.visit_state)
+                             visit_path=ns.visit_state,
+                             receiver_counter_dir=ns.receiver_counter_dir,
+                             receiver_center_path=ns.receiver_center_state)
     print(f"aquarium rehearsal backend on http://{ns.host}:{ns.port}"
           f"  (simulated; no audio device)", flush=True)
     try:
